@@ -1,0 +1,118 @@
+---
+- name: Install, configure and start Prometheus and node_exporter
+  hosts: monitoring
+  become: true
+
+  vars:
+    prometheus_version: "3.17.0"
+    node_exporter_version: "1.13.1"
+    arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts['architecture']] }}"
+    prometheus_pkg: "prometheus-{{ prometheus_version }}.linux-{{ arch }}"
+    node_exporter_pkg: "node_exporter-{{ node_exporter_version }}.linux-{{ arch }}"
+    release_base: "https://github.com/prometheus"
+
+  tasks:
+    - name: Create service users
+      ansible.builtin.user:
+        name: "{{ item }}"
+        system: true
+        shell: /sbin/nologin
+        create_home: false
+      loop: [prometheus, node_exporter]
+
+    - name: Create Prometheus directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: prometheus
+        group: prometheus
+        mode: "0755"
+      loop: [/etc/prometheus, /var/lib/prometheus]
+
+    - name: Download the release archives (checksum verified)
+      ansible.builtin.get_url:
+        url: "{{ release_base }}/{{ item.repo }}/releases/download/v{{ item.version }}/{{ item.pkg }}.tar.gz"
+        dest: "/opt/{{ item.pkg }}.tar.gz"
+        checksum: "sha256:{{ release_base }}/{{ item.repo }}/releases/download/v{{ item.version }}/sha256sums.txt"
+        mode: "0644"
+      loop:
+        - { repo: prometheus, version: "{{ prometheus_version }}", pkg: "{{ prometheus_pkg }}" }
+        - { repo: node_exporter, version: "{{ node_exporter_version }}", pkg: "{{ node_exporter_pkg }}" }
+
+    - name: Unpack the archives
+      ansible.builtin.unarchive:
+        src: "/opt/{{ item }}.tar.gz"
+        dest: /opt
+        remote_src: true
+        creates: "/opt/{{ item }}/LICENSE"
+      loop: ["{{ prometheus_pkg }}", "{{ node_exporter_pkg }}"]
+
+    - name: Install the binaries
+      ansible.builtin.copy:
+        src: "/opt/{{ item.pkg }}/{{ item.bin }}"
+        dest: "/usr/local/bin/{{ item.bin }}"
+        remote_src: true
+        mode: "0755"
+      loop:
+        - { pkg: "{{ prometheus_pkg }}", bin: prometheus }
+        - { pkg: "{{ prometheus_pkg }}", bin: promtool }
+        - { pkg: "{{ node_exporter_pkg }}", bin: node_exporter }
+      notify: [Restart prometheus, Restart node_exporter]
+
+    - name: Copy the alert rules
+      ansible.builtin.copy:
+        src: alert.rules.yml
+        dest: /etc/prometheus/alert.rules.yml
+        mode: "0644"
+        validate: /usr/local/bin/promtool check rules %s
+      notify: Restart prometheus
+
+    - name: Copy the Prometheus config
+      ansible.builtin.copy:
+        src: prometheus.yml
+        dest: /etc/prometheus/prometheus.yml
+        mode: "0644"
+      notify: Restart prometheus
+
+    - name: Install the systemd units
+      ansible.builtin.template:
+        src: "{{ item }}.service.j2"
+        dest: "/etc/systemd/system/{{ item }}.service"
+        mode: "0644"
+      loop: [prometheus, node_exporter]
+      notify: [Restart prometheus, Restart node_exporter]
+
+    - name: Enable and start both services
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+        daemon_reload: true
+      loop: [node_exporter, prometheus]
+
+    - name: Apply any pending restarts now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait until both services answer
+      ansible.builtin.uri:
+        url: "{{ item }}"
+      register: probe
+      until: probe.status == 200
+      retries: 15
+      delay: 2
+      loop:
+        - http://localhost:9090/-/ready
+        - http://localhost:9100/metrics
+
+  handlers:
+    - name: Restart prometheus
+      ansible.builtin.systemd_service:
+        name: prometheus
+        state: restarted
+        daemon_reload: true
+
+    - name: Restart node_exporter
+      ansible.builtin.systemd_service:
+        name: node_exporter
+        state: restarted
+        daemon_reload: true
